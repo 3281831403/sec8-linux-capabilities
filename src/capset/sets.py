@@ -58,7 +58,7 @@ CAPS = {
     "cap_checkpoint_restore": 40,
 }
 
-_DECIMAL = re.compile(r"[+-]?[0-9]+\Z")
+_DECIMAL = re.compile(r"(?:0|[1-9][0-9]*)\Z")
 
 
 def _index(value):
@@ -89,15 +89,19 @@ def parse_cap_list(text):
     if not isinstance(text, str) or not text:
         raise ValueError("capability list must be a non-empty string")
     parsed = []
+    seen = set()
     for chunk in text.split(","):
         piece = chunk.strip()
         if not piece:
             raise ValueError("empty capability in list")
         if _DECIMAL.match(piece):
-            parsed.append(_index(int(piece)))
+            index = _index(int(piece))
         else:
-            parsed.append(_index(piece.lower()))
-    parsed = sorted(set(parsed))
+            index = _index(piece)
+        if index in seen:
+            raise ValueError("capability list contains a duplicate capability")
+        seen.add(index)
+        parsed.append(index)
     return tuple(sorted(parsed))
 
 
@@ -105,12 +109,16 @@ def normalize_sets(sets):
     """Return the five capability sets as sorted, duplicate-free tuples."""
     if not isinstance(sets, dict):
         raise ValueError("capability sets must be a mapping")
+    missing = [key for key in KEYS if key not in sets]
+    if missing:
+        raise ValueError("capability sets are missing: %s" % ", ".join(missing))
     out = {}
     for key in KEYS:
-        out[key] = _members(sets.get(key, ()), key)
+        out[key] = _members(sets[key], key)
     if not set(out["effective"]) <= set(out["permitted"]):
         raise ValueError("effective capabilities must stay inside permitted")
-    if not set(out["ambient"]) <= set(out["permitted"]):
+    if not (set(out["ambient"]) <= set(out["permitted"])
+            and set(out["ambient"]) <= set(out["inheritable"])):
         raise ValueError("ambient capabilities need permitted and inheritable")
     return out
 
@@ -136,8 +144,13 @@ def exec_transition(sets, file_caps, nnp=False):
         (set(base["inheritable"]) & file_inheritable)
         | file_permitted
         | set(base["ambient"])
+    ) & bounding
+    effective = (
+        set(permitted) if effective_flag else set(base["ambient"])
     )
-    effective = set(permitted)
+    if nnp:
+        permitted = set(base["ambient"]) & bounding
+        effective = set(permitted)
     return normalize_sets(
         {
             "permitted": permitted,
@@ -153,8 +166,11 @@ def raise_ambient(sets, caps):
     """Add capabilities to the ambient set of a process."""
     base = normalize_sets(sets)
     wanted = set(parse_cap_list(caps))
-    if not wanted <= set(base["permitted"]):
+    if not (wanted <= set(base["permitted"])
+            and wanted <= set(base["inheritable"])):
         raise ValueError("ambient capabilities need permitted and inheritable")
+    if not wanted <= set(base["bounding"]):
+        raise ValueError("ambient capabilities must stay inside bounding")
     return normalize_sets(
         {
             "permitted": base["permitted"],
@@ -207,7 +223,7 @@ def advance_capset(session, stage, payload=None):
         raise ValueError("unknown stage")
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target <= current:
+    if target != current + 1:
         raise ValueError("capability stages advance one step at a time")
     state = copy.deepcopy(session)
     if stage == "normalized":
